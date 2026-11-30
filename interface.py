@@ -1,4 +1,9 @@
 import bpy
+import faulthandler
+import os
+import re
+import tempfile
+import time
 from . import properties
 
 def get_icon(attr):
@@ -75,12 +80,28 @@ def set_object_properties(context:bpy.types.Context, object:bpy.types.Object = N
             context.object.modifiers["EdgeSplit"].use_edge_angle = False
 
 
-class UI_OT_MaterialInitializer(bpy.types.Operator):
-    bl_idname = "ocarina.material_initializer"
-    bl_label = 'Initialize material'
-    bl_options = {"INTERNAL", "UNDO"}
+class MaterialInitializer:
+    def __init__(self, setup_object=True):
+        self.setup_object = setup_object
 
     def execute(self, context):
+        mat = context.material
+        collision_color = None
+        if ('is_f3d' in mat and mat.is_f3d and 'collision' in mat.name):
+            collision_color = tuple(mat.f3d_mat.prim_color)
+        with properties.node_setup.defer_material_updates(mat):
+            result = self.initialize(context)
+        properties.node_setup.set_simple_material(mat)
+        mat.blend_method = mat.ocarina.alpha_method
+        mat.alpha_threshold = 0.5
+        if not mat.ocarina.is_mesh:
+            shader = mat.node_tree.nodes['SOShader']
+            mat.blend_method = 'BLEND'
+            shader.inputs['Base Color'].default_value = collision_color or (0.82, 0.55, 0.35, 1)
+            shader.inputs['Alpha'].default_value = collision_color[3] if collision_color else 0.05
+        return result
+
+    def initialize(self, context):
         material = mat = context.material
         object = context.object
         mat_data: properties.Properties_Material = material.ocarina
@@ -98,8 +119,8 @@ class UI_OT_MaterialInitializer(bpy.types.Operator):
                 object.data.attributes.remove(object.data.attributes['Alpha'])
 
         obj_data.is_ocarina_object = True
-        mat_data.is_ocarina_material = True
         material.use_nodes = True
+        mat_data.is_ocarina_material = True
         mat_data.alpha_method = "CLIP"
 
 
@@ -114,7 +135,8 @@ class UI_OT_MaterialInitializer(bpy.types.Operator):
                 break
 
 
-        set_object_properties(context=context)
+        if self.setup_object:
+            set_object_properties(context=context)
 
         if swap_mode:
             if bpy.ops.object.mode_set.poll():
@@ -184,9 +206,6 @@ class UI_OT_MaterialInitializer(bpy.types.Operator):
                 mat.ocarina.collision.ignore_actor = mat.ootCollisionProperty.ignoreActorCollision
                 mat.ocarina.collision.ignore_proj = mat.ootCollisionProperty.ignoreProjectileCollision
 
-                mat.node_tree.nodes["SOShader"].inputs[0].default_value = mat.f3d_mat.prim_color
-                mat.node_tree.nodes["SOShader"].inputs[21].default_value = mat.f3d_mat.prim_color[3]
-
                 if mat.ootCollisionProperty.terrain == "0x01":
                     mat.ocarina.collision.steep = True
 
@@ -196,6 +215,15 @@ class UI_OT_MaterialInitializer(bpy.types.Operator):
 
         return {'FINISHED'}
 
+class UI_OT_MaterialInitializer(bpy.types.Operator):
+    bl_idname = "ocarina.material_initializer"
+    bl_label = 'Initialize material'
+    bl_options = {"INTERNAL", "UNDO"}
+
+    def execute(self, context):
+        return MaterialInitializer().execute(context)
+
+
 class UI_OT_MassInit(bpy.types.Operator):
     bl_idname = "ocarina.massinit"
     bl_label = 'Mass Initialize'
@@ -203,44 +231,85 @@ class UI_OT_MassInit(bpy.types.Operator):
     bl_options = {"INTERNAL", "UNDO"}
 
     def execute(self, context):
+        # Keep the last operation and Python stacks available even when Blender stops responding
+        log_path = os.path.join(tempfile.gettempdir(), 'so2-mass-initialize.log')
+        with open(log_path, 'w', encoding='utf-8', buffering=1) as log:
+            started = time.monotonic()
 
-          
-            bpy.ops.mesh.primitive_cube_add(size=1)
-            temp_obj = bpy.context.object
-            temp_obj.name = "TempMaterialObject"
+            def progress(message):
+                line = '[%.2fs] %s' % (time.monotonic() - started, message)
+                print('SO2 Mass Initialize: ' + line, flush=True)
+                log.write(line + '\n')
+                log.flush()
 
+            progress('Blender %s; file %s' % (bpy.app.version_string, bpy.data.filepath))
+            print('SO2 Mass Initialize log: ' + log_path, flush=True)
+            faulthandler.dump_traceback_later(30, repeat=True, file=log)
+            try:
+                result = self.initialize(context, progress)
+                progress('Finished')
+                return result
+            except Exception as error:
+                progress('Failed: %r' % error)
+                raise
+            finally:
+                faulthandler.cancel_dump_traceback_later()
 
-            original_materials = list(temp_obj.data.materials)
+    def initialize(self, context, progress):
+        progress('Preparing materials')
+        if context.object and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
 
-            for mat in bpy.data.materials:
-                if not mat.users:
-                    continue
-                # Detect if its already an SO mat
-                if 'ocarina' in mat and mat.ocarina.is_ocarina_material:
-                    continue
+        # Initialization can rename materials
+        materials = [mat for mat in bpy.data.materials
+                     if mat.users and not mat.library
+                     and not mat.ocarina.is_ocarina_material]
+        mesh = bpy.data.meshes.new('TempMaterialMesh')
+        temp_obj = bpy.data.objects.new('TempMaterialObject', mesh)
+        context.scene.collection.objects.link(temp_obj)
+        initializer = MaterialInitializer(setup_object=False)
+        try:
+            for index, mat in enumerate(materials, 1):
+                progress('Material %d/%d: %s (Fast64: %s)' % (
+                    index, len(materials), mat.name, getattr(mat, 'is_f3d', False)))
+                mesh.materials.clear()
+                mesh.materials.append(mat)
+                with context.temp_override(object=temp_obj, material=mat):
+                    # A nested bpy.ops call evaluates the entire scene after every material
+                    initializer.execute(context)
+        finally:
+            progress('Removing temporary object')
+            bpy.data.objects.remove(temp_obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
 
-                if len(temp_obj.data.materials) == 0:
-                    temp_obj.data.materials.append(mat)
-                else:
-                    temp_obj.data.materials[0] = mat 
+        for obj in context.scene.objects:
+            if obj.type != 'MESH' or obj.library or obj.data.library:
+                continue
+            progress('Mesh: %s (%d polygons)' % (obj.name, len(obj.data.polygons)))
+            if 'Alpha' in obj.data.attributes:
+                obj.data.attributes.remove(obj.data.attributes['Alpha'])
+            obj_materials = [slot.material for slot in obj.material_slots
+                             if slot.material is not None]
+            if any(mat.ocarina.is_ocarina_material for mat in obj_materials):
+                obj.ocarina.is_ocarina_object = True
+                for polygon in obj.data.polygons:
+                    polygon.use_smooth = True
+                if obj.modifiers.get('EdgeSplit') is None:
+                    modifier = obj.modifiers.new('EdgeSplit', 'EDGE_SPLIT')
+                    modifier.use_edge_angle = False
 
-                with bpy.context.temp_override(object=temp_obj, material=mat):
-                    bpy.ops.ocarina.material_initializer()
+            is_collision = (
+                'collision' in obj.name.lower()
+                or 'collision' in obj.data.name.lower()
+                or getattr(obj, 'ootEmptyType', None) == 'Collision'
+                or any('collision' in mat.name.lower()
+                       or (mat.ocarina.is_ocarina_material
+                           and not mat.ocarina.is_mesh)
+                       for mat in obj_materials))
+            if not is_collision:
+                obj.name = re.sub(r'_?room_(\d+)', r'#Room\1#', obj.name)
 
-            temp_obj.data.materials.clear()
-            for mat in original_materials:
-                temp_obj.data.materials.append(mat)
-
-            if temp_obj.name == "TempMaterialObject":
-                bpy.data.objects.remove(temp_obj)
-
-            # We remove attribute Alpha from Fast64
-            for obj in bpy.context.scene.objects:
-                if hasattr(obj.data, 'attributes'):
-                    if 'Alpha' in obj.data.attributes:
-                        obj.data.attributes.remove(obj.data.attributes['Alpha'])
-
-            return {'FINISHED'}
+        return {'FINISHED'}
 
 class UI_OT_Refresh(bpy.types.Operator):
     bl_idname = "ocarina.refresh"

@@ -1,8 +1,32 @@
 import bpy
 import os
+from contextlib import contextmanager
+from functools import wraps
 
 
 _preview_materials = {}
+_deferred_materials = set()
+
+
+@contextmanager
+def defer_material_updates(material):
+    """Copy conversion properties before building the material's nodes once."""
+    if material in _deferred_materials:
+        yield
+        return
+    _deferred_materials.add(material)
+    try:
+        yield
+    finally:
+        _deferred_materials.discard(material)
+
+
+def material_update(callback):
+    @wraps(callback)
+    def update(self, context):
+        if self.id_data not in _deferred_materials:
+            return callback(self, context)
+    return update
 
 
 def _texture_signature(material):
@@ -56,13 +80,17 @@ def refresh_mirror_previews(*args):
 
 
 def register():
-    refresh_mirror_previews()
+    # Blender restricts bpy.data during add-on registration. Refresh once the
+    # event loop resumes and material data is available again.
+    bpy.app.timers.register(refresh_mirror_previews, first_interval=0.0)
     bpy.app.handlers.load_post.append(refresh_mirror_previews)
     bpy.app.handlers.render_pre.append(refresh_mirror_previews)
     bpy.app.timers.register(poll_mirror_preview, first_interval=0.5, persistent=True)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(refresh_mirror_previews):
+        bpy.app.timers.unregister(refresh_mirror_previews)
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.render_pre):
         if refresh_mirror_previews in handlers:
             handlers.remove(refresh_mirror_previews)
@@ -297,7 +325,9 @@ def ensure_setup_and_get_nodes(material: bpy.types.Material):
             if object.data.vertex_colors.active is None:
                 object.data.vertex_colors.new(do_init=False)
 
-    create_uv_group()
+    group = bpy.data.node_groups.get('SOUVGroup')
+    if group is None or group.get('so_mirror_preview', 0) < 1:
+        create_uv_group()
 
     other_output_nodes = [
         node
@@ -440,11 +470,13 @@ def set_simple_material_uv_repeats(nodes:MaterialNodes, data):
 
  # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
+@material_update
 def on_material_image_update(self, context):
     mat: bpy.types.Material = context.material
 
     set_simple_material(mat)
 
+@material_update
 def on_material_use_transparency_update(self, context):
     mat: bpy.types.Material = context.material
     data = mat.ocarina
@@ -455,17 +487,20 @@ def on_material_use_transparency_update(self, context):
 def on_material_use_blend_transparency_update(self, context):
     on_material_use_transparency_update(self, context)
 
+@material_update
 def on_material_uv_repeat_update(self, context):
     mat: bpy.types.Material = context.material
 
     set_simple_material(mat)
 
+@material_update
 def on_material_update_culling(self, context):
     mat: bpy.types.Material = context.material
     data = mat.ocarina
 
     mat.use_backface_culling = data.culling
 
+@material_update
 def on_material_update_pixelating(self, context):
     material: bpy.types.Material = context.material
     data = material.ocarina
@@ -476,12 +511,14 @@ def on_material_update_pixelating(self, context):
 
     sodata_pixelated(texel0, data)
 
+@material_update
 def on_material_update_alphamask(self, context):
     material: bpy.types.Material = context.material
     data = material.ocarina
     node_tree = material.node_tree
     sodata_multi_alpha(node_tree.nodes.get("SOTexAlpMixer"), data)
 
+@material_update
 def on_material_disable_mesh(self, context):
     material: bpy.types.Material = context.material
     data = material.ocarina
@@ -496,6 +533,7 @@ def on_material_disable_mesh(self, context):
         material.blend_method = "BLEND"
         nodes.shader.inputs["Alpha"].default_value = 0.05
 
+@material_update
 def on_material_update_alpha(self, context):
     material: bpy.types.Material = context.material
     data = material.ocarina
@@ -507,6 +545,7 @@ def on_material_update_alpha(self, context):
 
     return
 
+@material_update
 def on_material_update_multi_alpha(self, context):
     material: bpy.types.Material = context.material
     data = material.ocarina
@@ -517,6 +556,7 @@ def on_material_update_multi_alpha(self, context):
 
     return
 
+@material_update
 def on_material_update_shift(self, context):
     material: bpy.types.Material = context.material
     data = material.ocarina
