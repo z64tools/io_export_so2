@@ -37,7 +37,7 @@ def mesh_triangulate(me):
     bm.to_mesh(me)
     bm.free()
 
-def write_mtl(scene, filepath, path_mode, copy_set, mtl_dict, copy_textures):
+def write_mtl(scene, filepath, path_mode, copy_set, mtl_dict, extractcopy_textures):
     source_dir = os.path.dirname(bpy.data.filepath)
     dest_dir = os.path.dirname(filepath)
 
@@ -64,63 +64,23 @@ def write_mtl(scene, filepath, path_mode, copy_set, mtl_dict, copy_textures):
                 data:properties.Properties_Material = mat.ocarina
 
                 if data.is_ocarina_material:
-                    if copy_textures:
-                        image = data.texture_0
-                
+                    for image, map_name in (
+                        (data.texture_0, "map_Kd"),
+                        (data.texture_1, "map_Ks"),
+                    ):
                         if image is not None:
-                            filepath = io_utils.path_reference(
+                            texture_path = io_utils.path_reference(
                                 image.filepath,
                                 source_dir,
                                 dest_dir,
-                                path_mode,
-                                "",
+                                "COPY" if extractcopy_textures else path_mode,
+                                "textures" if extractcopy_textures else "",
                                 copy_set,
                                 image.library,
                             )
-                            fw("map_Kd %s\n" % repr(filepath)[1:-1])
-
-                        image = data.texture_1
-
-                        if image is not None:
-                            filepath = io_utils.path_reference(
-                                image.filepath,
-                                source_dir,
-                                dest_dir,
-                                path_mode,
-                                "",
-                                copy_set,
-                                image.library,
-                            )
-                            fw("map_Ks %s\n" % repr(filepath)[1:-1])
-                    
-                    else:
-                        image = data.texture_0
-                
-                        if image is not None:
-                            filepath = io_utils.path_reference(
-                                image.filepath,
-                                source_dir,
-                                dest_dir,
-                                path_mode,
-                                "",
-                                copy_set,
-                                image.library,
-                            )
-                            fw("map_Kd %s\n" % repr(filepath)[1:-1])
-
-                        image = data.texture_1
-
-                        if image is not None:
-                            filepath = io_utils.path_reference(
-                                image.filepath,
-                                source_dir,
-                                dest_dir,
-                                path_mode,
-                                "",
-                                copy_set,
-                                image.library,
-                            )
-                            fw("map_Ks %s\n" % repr(filepath)[1:-1])
+                            if extractcopy_textures:
+                                texture_path = texture_path.replace("\\", "/")
+                            fw("%s %s\n" % (map_name, repr(texture_path)[1:-1]))
                     tags_0 = ""
                     tags_1 = ""
                     if data.texture_0 is not None:
@@ -320,7 +280,7 @@ def write_file(
     EXPORT_KEEP_VERT_ORDER=False,
     EXPORT_POLYGROUPS=False,
     EXPORT_GLOBAL_MATRIX=None,
-    EXPORT_COPY_TEXTURES=False,
+    EXPORT_EXTRACTCOPY_TEXTURES=True,
     EXPORT_PATH_MODE="AUTO",
     progress=ProgressReport(),
 ):
@@ -371,6 +331,18 @@ def write_file(
                 % (bpy.app.version_string, os.path.basename(bpy.data.filepath))
             )
             fw("# www.blender.org\n")
+
+            # camera export
+            for camera in scene.objects:
+                if camera.type != "CAMERA":
+                    continue
+                camera.data.lens_unit = "FOV"
+                evaluated_camera = camera.evaluated_get(depsgraph)
+                camera_matrix = evaluated_camera.matrix_world
+                position = camera_matrix.to_translation()
+                rotation = camera_matrix.to_euler("XYZ")
+                fw("# Camera | %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n"
+                   % (*position, *rotation, evaluated_camera.data.angle))
 
             # Tell the obj file what material file to use.
             if EXPORT_MTL:
@@ -844,7 +816,7 @@ def write_file(
 
         # Now we have all our materials, save them
         if EXPORT_MTL:
-            write_mtl(scene, mtlfilepath, EXPORT_PATH_MODE, copy_set, mtl_dict, EXPORT_COPY_TEXTURES)
+            write_mtl(scene, mtlfilepath, EXPORT_PATH_MODE, copy_set, mtl_dict, EXPORT_EXTRACTCOPY_TEXTURES)
 
         # copy all collected files.
         io_utils.path_reference_copy(copy_set)
@@ -865,7 +837,7 @@ def _write(
     EXPORT_POLYGROUPS,
     EXPORT_SEL_ONLY,  # ok
     EXPORT_GLOBAL_MATRIX,
-    EXPORT_COPY_TEXTURES,
+    EXPORT_EXTRACTCOPY_TEXTURES,
     EXPORT_PATH_MODE,  # Not used
 ):
 
@@ -902,7 +874,7 @@ def _write(
             EXPORT_KEEP_VERT_ORDER,
             EXPORT_POLYGROUPS,
             EXPORT_GLOBAL_MATRIX,
-            EXPORT_COPY_TEXTURES,
+            EXPORT_EXTRACTCOPY_TEXTURES,
             EXPORT_PATH_MODE,
             progress,
         )
@@ -926,11 +898,14 @@ def save(
     use_vertex_groups=False,
     use_selection=True,
     global_matrix=None,
-    copy_textures=False,
+    extractcopy_textures=True,
     path_mode="AUTO",
     skip_dialog=False
 ):
     
+    if extractcopy_textures:
+        bpy.ops.file.unpack_all(method="USE_LOCAL")
+
     if path_mode == "AUTO":
         path_mode = "RELATIVE"
 
@@ -950,7 +925,7 @@ def save(
         EXPORT_POLYGROUPS=use_vertex_groups,
         EXPORT_SEL_ONLY=use_selection,
         EXPORT_GLOBAL_MATRIX=global_matrix,
-        EXPORT_COPY_TEXTURES=copy_textures,
+        EXPORT_EXTRACTCOPY_TEXTURES=extractcopy_textures,
         EXPORT_PATH_MODE=path_mode,
     )
 
@@ -1037,10 +1012,10 @@ class ExportOBJ(bpy.types.Operator, ExportHelper):
         description="",
         default=False,
     )
-    copy_textures: BoolProperty(
-        name="Copy Textures",
-        description="",
-        default=False,
+    extractcopy_textures: BoolProperty(
+        name="Extract & Copy Textures",
+        description="Unpack textures and copy them to the export textures folder using relative paths, ignoring Path Mode",
+        default=True,
     )
 
     global_scale: FloatProperty(
@@ -1107,7 +1082,7 @@ class ExportOBJ(bpy.types.Operator, ExportHelper):
 
         layout.prop(operator, "global_scale")
         layout.prop(operator, "path_mode")
-        layout.prop(operator, "copy_textures")
+        layout.prop(operator, "extractcopy_textures")
         layout.prop(operator, "group_by_material")
         layout.prop(operator, "group_name_use_collection")
         layout.prop(operator, "ignore_SO_group_settings")
